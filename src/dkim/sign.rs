@@ -4,12 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  */
 
-use super::{DkimSigner, Done, Signature, canonicalize::CanonicalHeaders};
+use super::{BodyHash, DkimSigner, Done, Signature, canonicalize::CanonicalHeaders};
 use crate::SystemTime;
 use crate::{
     Error,
     common::{
-        crypto::SigningKey,
+        crypto::{HashAlgorithm, SigningKey},
         headers::{ChainedHeaderIterator, HeaderIterator, HeaderStream, Writable, Writer},
     },
 };
@@ -42,9 +42,65 @@ impl<T: SigningKey> DkimSigner<T, Done> {
         )
     }
 
+    /// Computes the body hash (`bh=`) of a complete RFC 5322 message with this
+    /// signer's body canonicalization and hash algorithm.
+    ///
+    /// Pass the result to [`sign_with_body_hash`](DkimSigner::sign_with_body_hash)
+    /// to sign the same message with several signers (for example a sender
+    /// domain and a feedback-loop domain) while canonicalizing and hashing the
+    /// body only once.
+    pub fn compute_body_hash(&self, message: &[u8]) -> BodyHash {
+        let mut headers = HeaderIterator::new(message);
+        while headers.next_header().is_some() {}
+        BodyHash {
+            canonicalization: self.template.cb,
+            algorithm: HashAlgorithm::from(self.template.a),
+            hash: self
+                .key
+                .hash(self.template.cb.canonical_body(headers.body(), u64::MAX))
+                .as_ref()
+                .to_vec(),
+        }
+    }
+
+    /// Signs a complete RFC 5322 message using a body hash computed earlier
+    /// with [`compute_body_hash`](DkimSigner::compute_body_hash), skipping the
+    /// body canonicalization and hashing.
+    ///
+    /// Otherwise identical to [`sign`](DkimSigner::sign). The body hash is
+    /// not checked against the message: it must be the hash of this
+    /// message's body, or the signature will not verify. A body hash computed
+    /// with a different body canonicalization or hash algorithm than this
+    /// signer's is ignored, and the body is hashed again.
+    #[inline(always)]
+    pub fn sign_with_body_hash(
+        &self,
+        message: &[u8],
+        body_hash: &BodyHash,
+    ) -> crate::Result<Signature> {
+        self.sign_stream_inner(
+            HeaderIterator::new(message),
+            Some(body_hash),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        )
+    }
+
+    #[inline(always)]
     fn sign_stream<'x>(
         &self,
         message: impl HeaderStream<'x>,
+        now: u64,
+    ) -> crate::Result<Signature> {
+        self.sign_stream_inner(message, None, now)
+    }
+
+    fn sign_stream_inner<'x>(
+        &self,
+        message: impl HeaderStream<'x>,
+        body_hash: Option<&BodyHash>,
         now: u64,
     ) -> crate::Result<Signature> {
         // Canonicalize headers and body
@@ -57,7 +113,10 @@ impl<T: SigningKey> DkimSigner<T, Done> {
 
         // Create Signature
         let mut signature = self.template.clone();
-        signature.bh = self.key.hash(canonical_body).as_ref().to_vec();
+        signature.bh = match body_hash.filter(|body_hash| body_hash.is_compatible(&self.template)) {
+            Some(body_hash) => body_hash.as_bytes().to_vec(),
+            None => self.key.hash(canonical_body).as_ref().to_vec(),
+        };
         signature.t = now;
         signature.x = if signature.x > 0 {
             now + signature.x
@@ -167,6 +226,79 @@ pub mod test {
                 "bu6xNc6SSIgpvwryAAzJEVwmaBqvE8RNk3Vg10lBZEuNsj2Q==;",
             ),
             signature.to_string()
+        );
+    }
+
+    #[test]
+    fn dkim_sign_with_body_hash() {
+        let key = || {
+            RsaKey::<Sha256>::from_key_der(PrivateKeyDer::Pkcs1(
+                PrivatePkcs1KeyDer::from_pem_slice(RSA_PRIVATE_KEY.as_bytes()).unwrap(),
+            ))
+            .unwrap()
+        };
+        let message = concat!(
+            "From: hello@stalw.art\r\n",
+            "To: dkim@stalw.art\r\n",
+            "Subject: Testing  DKIM!\r\n\r\n",
+            "Here  goes the test\r\n\r\n"
+        )
+        .as_bytes();
+        let now = 311923920;
+
+        let signer = DkimSigner::from_key(key())
+            .domain("stalw.art")
+            .selector("default")
+            .headers(["From", "To", "Subject"]);
+        let fbl_signer = DkimSigner::from_key(key())
+            .domain("fbl.stalw.art")
+            .selector("default")
+            .headers(["From", "To", "Subject"]);
+
+        // A reused body hash gives the same signature as hashing the body.
+        let body_hash = signer.compute_body_hash(message);
+        let reference = signer
+            .sign_stream(HeaderIterator::new(message), now)
+            .unwrap();
+        assert_eq!(body_hash.as_bytes(), reference.bh.as_slice());
+        assert_eq!(body_hash.canonicalization(), Canonicalization::Relaxed);
+        assert_eq!(body_hash.algorithm(), HashAlgorithm::Sha256);
+        assert_eq!(
+            signer
+                .sign_stream_inner(HeaderIterator::new(message), Some(&body_hash), now)
+                .unwrap(),
+            reference
+        );
+
+        // The same body hash serves a second signer for another domain.
+        assert_eq!(
+            fbl_signer
+                .sign_stream_inner(HeaderIterator::new(message), Some(&body_hash), now)
+                .unwrap(),
+            fbl_signer
+                .sign_stream(HeaderIterator::new(message), now)
+                .unwrap()
+        );
+        assert_eq!(
+            signer.sign_with_body_hash(message, &body_hash).unwrap().bh,
+            reference.bh
+        );
+
+        // A body hash made with another body canonicalization is not used.
+        let simple_signer = DkimSigner::from_key(key())
+            .domain("stalw.art")
+            .selector("default")
+            .headers(["From", "To", "Subject"])
+            .body_canonicalization(Canonicalization::Simple);
+        let simple_reference = simple_signer
+            .sign_stream(HeaderIterator::new(message), now)
+            .unwrap();
+        assert_ne!(simple_reference.bh, reference.bh);
+        assert_eq!(
+            simple_signer
+                .sign_stream_inner(HeaderIterator::new(message), Some(&body_hash), now)
+                .unwrap(),
+            simple_reference
         );
     }
 
